@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
-# Dump the MariaDB database named in JAWSDB_MARIA_URL (.env).
+# Dump the MariaDB database from JAWSDB_MARIA_URL.
+# The environment variable wins. Otherwise the script reads .env with dotenv.
 set -euo pipefail
 umask 077
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 env_file="${root}/.env"
 
-if [[ ! -f "${env_file}" ]]; then
-  echo "Missing ${env_file}" >&2
-  exit 1
+if [[ -z "${JAWSDB_MARIA_URL:-}" ]]; then
+  if [[ ! -f "${env_file}" ]]; then
+    echo "JAWSDB_MARIA_URL is not set and ${env_file} is missing" >&2
+    exit 1
+  fi
+  if ! command -v node >/dev/null 2>&1 || [[ ! -f "${root}/node_modules/dotenv/package.json" ]]; then
+    echo "JAWSDB_MARIA_URL is not set. Export it, or install node modules so .env can be read." >&2
+    exit 1
+  fi
+  JAWSDB_MARIA_URL="$(
+    cd "${root}" && node -e 'require("dotenv").config(); process.stdout.write(process.env.JAWSDB_MARIA_URL || "")'
+  )"
 fi
 
-raw="$(grep -E '^JAWSDB_MARIA_URL=' "${env_file}" | head -n 1 || true)"
-raw="${raw#JAWSDB_MARIA_URL=}"
-if [[ "${raw}" == \'*\' ]]; then
-  raw="${raw:1:${#raw}-2}"
-elif [[ "${raw}" == \"*\" ]]; then
-  raw="${raw:1:${#raw}-2}"
-fi
-
+raw="${JAWSDB_MARIA_URL}"
 if [[ -z "${raw}" ]]; then
-  echo "JAWSDB_MARIA_URL is missing in ${env_file}" >&2
+  echo "JAWSDB_MARIA_URL is missing" >&2
   exit 1
 fi
 
@@ -67,12 +70,23 @@ user="$(urldecode "${userinfo%%:*}")"
 password="$(urldecode "${userinfo#*:}")"
 hostport="${after_at%%/*}"
 database="$(urldecode "${after_at#*/}")"
-host="${hostport%%:*}"
-if [[ "${hostport}" == *:* ]]; then
+if [[ "${hostport}" == \[*\]* ]]; then
+  host="${hostport#\[}"
+  host="${host%%\]*}"
+  if [[ "${hostport}" == *\]:* ]]; then
+    port="${hostport##*\]:}"
+  else
+    port="3306"
+  fi
+elif [[ "${hostport}" == *:* ]]; then
+  host="${hostport%%:*}"
   port="${hostport##*:}"
 else
+  host="${hostport}"
   port="3306"
 fi
+host="$(urldecode "${host}")"
+host="${host,,}"
 
 if [[ -z "${user}" || -z "${host}" || -z "${database}" || -z "${port}" ]]; then
   echo "JAWSDB_MARIA_URL must look like mysql://user:password@host:port/database" >&2
@@ -108,15 +122,26 @@ chmod 600 "${cnf}" "${part}"
   printf 'port=%s\n' "${port}"
 } >"${cnf}"
 
+helptext="$("${dump_bin}" --help 2>&1 || true)"
+dump_args=(
+  --defaults-file="${cnf}"
+  --single-transaction
+  --quick
+  --no-tablespaces
+  --triggers
+  --verbose
+)
+if [[ "${helptext}" == *"--disable-ssl"* ]]; then
+  dump_args+=(--disable-ssl)
+elif [[ "${helptext}" == *"--skip-ssl"* ]]; then
+  dump_args+=(--skip-ssl)
+fi
+if [[ "${helptext}" == *"column-statistics"* ]]; then
+  dump_args+=(--column-statistics=0)
+fi
+
 # --defaults-file is first so ~/.my.cnf cannot replace this host or password.
-"${dump_bin}" \
-  --defaults-file="${cnf}" \
-  --single-transaction \
-  --quick \
-  --routines \
-  --triggers \
-  --verbose \
-  "${database}" | gzip -c >"${part}"
+"${dump_bin}" "${dump_args[@]}" -- "${database}" | gzip -c >"${part}"
 
 mv "${part}" "${outfile}"
 echo "Wrote ${outfile}"

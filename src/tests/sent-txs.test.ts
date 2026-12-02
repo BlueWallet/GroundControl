@@ -70,9 +70,43 @@ describe("loadSentTxs", () => {
     const first = await loadSentTxs(connectionWith(query));
     vi.setSystemTime(new Date("2026-12-02T12:01:00Z"));
     const second = await loadSentTxs(connectionWith(query));
+    const third = await loadSentTxs(connectionWith(query));
 
     expect(second).toEqual(first);
-    expect(second).toEqual([{ day: "2026-12-02", txids: 8, ios_txids: 5, android_txids: 3, devices: 6 }]);
+    expect(third).toEqual([{ day: "2026-12-02", txids: 8, ios_txids: 5, android_txids: 3, devices: 6 }]);
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts the cache minute when the query finishes", async () => {
+    const query = vi.fn().mockImplementation(async () => {
+      vi.setSystemTime(new Date("2026-12-02T12:01:30Z"));
+      return [{ day: "2026-12-02", txids: "1", ios_txids: "1", android_txids: "0", devices: "1" }];
+    });
+
+    await loadSentTxs(connectionWith(query));
+    vi.setSystemTime(new Date("2026-12-02T12:02:29Z"));
+    await loadSentTxs(connectionWith(query));
+
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one query across overlapping callers", async () => {
+    let release: (rows: Array<Record<string, unknown>>) => void = () => {};
+    const query = vi.fn().mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve;
+      })
+    );
+    const row = [{ day: "2026-12-02", txids: "1", ios_txids: "1", android_txids: "0", devices: "1" }];
+    const expected = [{ day: "2026-12-02", txids: 1, ios_txids: 1, android_txids: 0, devices: 1 }];
+
+    const first = loadSentTxs(connectionWith(query));
+    const second = loadSentTxs(connectionWith(query));
+    release(row);
+
+    await expect(first).resolves.toEqual(expected);
+    await expect(second).resolves.toEqual(expected);
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
   it("returns no count when the first query fails", async () => {
