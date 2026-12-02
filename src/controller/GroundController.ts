@@ -12,6 +12,7 @@ import { paths, components } from "../openapi/api";
 import { ADDRESS_IGNORE_LIST } from "../address-ignore-list";
 import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, PUSH_IDENTITY_REJECT_MESSAGE, pushIdentityFitsStorage } from "../push-identity";
 import { NOTIFICATION_PAYLOAD_REJECT_MESSAGE, notificationPayloadIsSendable } from "../notification-payload";
+import { loadSentTxs } from "../sent-txs";
 require("dotenv").config();
 const pck = require("../../package.json");
 if (!process.env.JAWSDB_MARIA_URL || !process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_PROJECT_ID) {
@@ -248,6 +249,7 @@ export class GroundController {
       .createQueryBuilder(PushLog, "PushLog")
       .where("PushLog.created >= NOW() - INTERVAL 24 HOUR AND PushLog.success = :success", { success: true })
       .getCount();
+    const sent_txs = await loadSentTxs(this._connection);
 
     const serverInfo: paths["/ping"]["get"]["responses"]["200"]["content"]["application/json"] = {
       name: pck.name,
@@ -257,6 +259,7 @@ export class GroundController {
       last_processed_block: keyVal ? +keyVal.value : 0,
       send_queue_size,
       sent_24h,
+      ...(sent_txs ? { sent_txs } : {}),
     };
 
     return serverInfo;

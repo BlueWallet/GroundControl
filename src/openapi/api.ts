@@ -134,6 +134,14 @@ export type components = {
       last_processed_block?: number;
       send_queue_size?: number;
       sent_24h?: number;
+      /** @description Distinct bitcoin txids subscribed per calendar day, from midnight 7 days ago through now. This estimates transactions sent from BlueWallet. */
+      sent_txs?: ({
+        day?: string;
+        txids?: number;
+        ios_txids?: number;
+        android_txids?: number;
+        devices?: number;
+      } & { [key: string]: unknown })[];
     } & { [key: string]: unknown };
     /** @enum {string} */
     NotificationLevel: "transactions" | "news" | "price" | "tips";

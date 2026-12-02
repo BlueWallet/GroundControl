@@ -171,6 +171,22 @@ components:
           type: "number"
         sent_24h:
           type: "number"
+        sent_txs:
+          type: "array"
+          description: "Distinct bitcoin txids subscribed per calendar day, from midnight 7 days ago through now. This estimates transactions sent from BlueWallet."
+          items:
+            type: "object"
+            properties:
+              day:
+                type: "string"
+              txids:
+                type: "number"
+              ios_txids:
+                type: "number"
+              android_txids:
+                type: "number"
+              devices:
+                type: "number"
 
     NotificationLevel:
       type: string
