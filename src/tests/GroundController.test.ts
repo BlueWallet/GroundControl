@@ -104,6 +104,7 @@ describe("GroundController", () => {
   beforeEach(async () => {
     // Reset mocks
     vi.clearAllMocks();
+    mockConnection.query.mockResolvedValue([]);
 
     // Set up require mock to return the mocked crypto module
     (global as any).require = vi.fn().mockImplementation((module: string) => {
