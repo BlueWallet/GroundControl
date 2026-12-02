@@ -21,9 +21,11 @@ export type SentTxDay = {
 };
 
 let sentTxsCache: { at: number; rows: SentTxDay[] } | undefined;
+let sentTxsInflight: Promise<SentTxDay[] | undefined> | undefined;
 
 export function clearSentTxsCache() {
   sentTxsCache = undefined;
+  sentTxsInflight = undefined;
 }
 
 function mapSentTxRows(sentTxRows: Array<Record<string, unknown>>): SentTxDay[] {
@@ -36,19 +38,28 @@ function mapSentTxRows(sentTxRows: Array<Record<string, unknown>>): SentTxDay[] 
   }));
 }
 
-export async function loadSentTxs(connection: Pick<DataSource, "query">): Promise<SentTxDay[] | undefined> {
-  const now = Date.now();
-  if (sentTxsCache && now - sentTxsCache.at < SENT_TXS_TTL_MS) {
-    return sentTxsCache.rows;
-  }
-
+async function readSentTxs(connection: Pick<DataSource, "query">): Promise<SentTxDay[] | undefined> {
   try {
     const sentTxRows = (await connection.query(SENT_TXS_SQL)) as Array<Record<string, unknown>>;
     const rows = mapSentTxRows(sentTxRows);
-    sentTxsCache = { at: now, rows };
+    sentTxsCache = { at: Date.now(), rows };
     return rows;
   } catch (error) {
     console.error("sent_txs query failed:", error);
+    if (sentTxsCache) sentTxsCache = { at: Date.now(), rows: sentTxsCache.rows };
     return sentTxsCache?.rows;
   }
+}
+
+export function loadSentTxs(connection: Pick<DataSource, "query">): Promise<SentTxDay[] | undefined> {
+  const now = Date.now();
+  if (sentTxsCache && now - sentTxsCache.at < SENT_TXS_TTL_MS) {
+    return Promise.resolve(sentTxsCache.rows);
+  }
+  if (!sentTxsInflight) {
+    sentTxsInflight = readSentTxs(connection).finally(() => {
+      sentTxsInflight = undefined;
+    });
+  }
+  return sentTxsInflight;
 }

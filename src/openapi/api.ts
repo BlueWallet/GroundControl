@@ -134,7 +134,7 @@ export type components = {
       last_processed_block?: number;
       send_queue_size?: number;
       sent_24h?: number;
-      /** @description Distinct bitcoin txids subscribed per calendar day, from midnight 7 days ago through now. This estimates transactions sent from BlueWallet. */
+      /** @description Distinct subscribed txids per calendar day, from midnight 7 days ago through now. This estimates transactions sent from BlueWallet. ios_txids and android_txids can count the same txid. txids counts it once. */
       sent_txs?: ({
         day?: string;
         txids?: number;
