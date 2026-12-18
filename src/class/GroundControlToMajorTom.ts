@@ -231,6 +231,24 @@ export class GroundControlToMajorTom {
     if (pushNotification.os === "ios") return GroundControlToMajorTom._pushToApns(dataSource, apnsP8, pushNotification.token, apnsPayload, pushNotification, pushNotification.hash);
   }
 
+  /**
+   * For a token that has an encryption key. Apple and Google get the ciphertext and nothing else:
+   * no title, no badge, no data fields. The app decrypts and builds the text itself.
+   */
+  static async pushEncrypted(dataSource: DataSource, serverKey: string, apnsP8: string, target: { token: string; os: string }, push: { body: Buffer; collapseId?: string }): Promise<void> {
+    const enc = push.body.toString("base64url");
+    const noDataFields = {} as components["schemas"]["PushNotificationBase"];
+
+    // data-only and high priority, so that the app is woken up to decrypt it
+    const fcmPayload = { message: { data: { enc }, android: { priority: "HIGH", ttl: "86400s" } } };
+
+    // the alert is what the user sees if the app's notification extension cannot decrypt
+    const apnsPayload = { aps: { alert: { body: "New notification" }, "mutable-content": 1, sound: "default" }, enc, data: {} };
+
+    if (target.os === "android") return GroundControlToMajorTom._pushToFcm(dataSource, serverKey, target.token, fcmPayload, noDataFields);
+    if (target.os === "ios") return GroundControlToMajorTom._pushToApns(dataSource, apnsP8, target.token, apnsPayload, noDataFields, push.collapseId);
+  }
+
   protected static async _pushToApns(dataSource: DataSource, apnsP8: string, token: string, apnsPayload: object, pushNotification: components["schemas"]["PushNotificationBase"], collapseId): Promise<void> {
     for (const dataKey of Object.keys(pushNotification)) {
       if (["token", "os", "badge", "level"].includes(dataKey)) continue;

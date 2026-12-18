@@ -2,11 +2,13 @@ import "reflect-metadata";
 import { SendQueue } from "./entity/SendQueue";
 import { GroundControlToMajorTom } from "./class/GroundControlToMajorTom";
 import { TokenConfiguration } from "./entity/TokenConfiguration";
+import { TokenKey } from "./entity/TokenKey";
 import { NOTIFICATION_LEVEL_NEWS, NOTIFICATION_LEVEL_PRICE, NOTIFICATION_LEVEL_TIPS, NOTIFICATION_LEVEL_TRANSACTIONS } from "./openapi/constants";
 import dataSource from "./data-source";
 import { components } from "./openapi/api";
 import { isDataTooLongError, PUSH_IDENTITY_MAX_LENGTH, pushIdentityFitsStorage } from "./push-identity";
 import { MalformedNotificationError, notificationPayloadIsSendable } from "./notification-payload";
+import { planDelivery } from "./encrypted-push";
 require("dotenv").config();
 if (!process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_PROJECT_ID) {
   console.error("not all env variables set");
@@ -33,6 +35,7 @@ dataSource
 
     const sendQueueRepository = dataSource.getRepository(SendQueue);
     const tokenConfigurationRepository = dataSource.getRepository(TokenConfiguration);
+    const tokenKeyRepository = dataSource.getRepository(TokenKey);
 
     while (1) {
       // getting random record so multiple workers wont fight for the same record to send
@@ -121,17 +124,14 @@ dataSource
         continue;
       }
 
-      if (!!tokenConfig.redacted) {
-        // user wants to hide contents from apple/google
-        const redactedPayload: components["schemas"]["PushNotificationMessage"] = {
-          type: 5,
-          text: "You have a new notification",
-          token: payload.token,
-          os: payload.os,
-          level: NOTIFICATION_LEVEL_TRANSACTIONS,
-        };
-        payload = redactedPayload;
+      // redacted: user wants to hide contents from apple/google. a token with a key gets ciphertext instead
+      const delivery = planDelivery(payload, !!tokenConfig.redacted, await tokenKeyRepository.findOneBy({ os: payload.os, token: payload.token }), Date.now());
+      if (!delivery) {
+        console.warn(`dropping send_queue id=${record.id}: nothing to send`);
+        await sendQueueRepository.remove(record);
+        continue;
       }
+      if ("plain" in delivery) payload = delivery.plain;
 
       if (!notificationPayloadIsSendable(payload)) {
         console.warn(`dropping send_queue id=${record.id}: type ${payload?.type} notification is missing a required field`);
@@ -144,6 +144,12 @@ dataSource
         process.exit(2);
       }, 21000);
       try {
+        if ("encrypted" in delivery) {
+          process.env.VERBOSE && console.log("pushing encrypted to token", payload.token, payload.os);
+          await GroundControlToMajorTom.pushEncrypted(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload, delivery.encrypted);
+          await sendQueueRepository.remove(record);
+          continue;
+        }
         switch (payload.type) {
           case 2:
             payload = <components["schemas"]["PushNotificationOnchainAddressGotPaid"]>payload;

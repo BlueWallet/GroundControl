@@ -386,6 +386,31 @@ describe("GroundControlToMajorTom", () => {
     });
   });
 
+  describe("pushEncrypted", () => {
+    const push = { body: Buffer.from("CIPHERTEXT"), collapseId: "c".repeat(64) };
+
+    it("sends a data-only high-priority FCM message with nothing but enc", async () => {
+      (global.fetch as any).mockResolvedValue({ text: vi.fn().mockResolvedValue('{"name":"ok"}') });
+
+      await GroundControlToMajorTom.pushEncrypted(mockDataSource, "bearer", "jwt", { token: "T", os: "android" }, push);
+
+      const sent = JSON.parse((global.fetch as any).mock.calls[0][1].body);
+      expect(sent).toEqual({ message: { token: "T", data: { enc: "Q0lQSEVSVEVYVA" }, android: { priority: "HIGH", ttl: "86400s" } } });
+    });
+
+    it("sends a generic mutable APNS alert with enc and a hashed collapse id", async () => {
+      const mockApnsPush = vi.spyOn(GroundControlToMajorTom as any, "_pushToApns").mockResolvedValue(undefined);
+
+      await GroundControlToMajorTom.pushEncrypted(mockDataSource, "bearer", "jwt", { token: "T", os: "ios" }, push);
+
+      const [, , token, payload, dataFields, collapseId] = mockApnsPush.mock.calls[0];
+      expect(token).toBe("T");
+      expect(payload).toEqual({ aps: { alert: { body: "New notification" }, "mutable-content": 1, sound: "default" }, enc: "Q0lQSEVSVEVYVA", data: {} });
+      expect(dataFields).toEqual({});
+      expect(collapseId).toBe("c".repeat(64));
+    });
+  });
+
   describe("killDeadToken", () => {
     it("should delete token from all related repositories", async () => {
       const mockToken = "dead-token";
