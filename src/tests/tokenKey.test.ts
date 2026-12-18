@@ -27,6 +27,12 @@ describe("registerTokenKey", () => {
     expect(await registerTokenKey(repo, "T", "ios", KEY)).toBe("stored");
     expect(repo.insert).toHaveBeenCalledWith({ token: "T", os: "ios", v: 1, p256dh: P256DH, auth: AUTH });
   });
+  it("stores the UnifiedPush endpoint next to the key", async () => {
+    const repo = { insert: vi.fn().mockResolvedValue({}), findOneBy: vi.fn() };
+    await registerTokenKey(repo, "T", "unifiedpush", KEY, "https://ntfy.sh/up1");
+    expect(repo.insert.mock.calls[0][0].endpoint).toBe("https://ntfy.sh/up1");
+  });
+
   it("treats the identical key as already stored", async () => {
     const repo = { insert: vi.fn().mockRejectedValue(dup), findOneBy: vi.fn().mockResolvedValue({ ...KEY }) };
     expect(await registerTokenKey(repo, "T", "ios", KEY)).toBe("same");

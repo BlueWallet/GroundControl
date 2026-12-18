@@ -11,6 +11,11 @@ export function pushIdentityFitsStorage(os: unknown, token: unknown): boolean {
   return fitsVarcharColumn(os) && fitsVarcharColumn(token);
 }
 
+/** What is stored as `os` picks the transport. Anything unknown is treated as iOS, as it always was. */
+export function normalizeOs(os: unknown): "android" | "ios" | "unifiedpush" {
+  return os === "android" || os === "unifiedpush" ? os : "ios";
+}
+
 /** Unlengthened TypeORM string columns are `varchar(255)` on MariaDB. */
 export function fitsVarcharColumn(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= PUSH_IDENTITY_MAX_LENGTH;

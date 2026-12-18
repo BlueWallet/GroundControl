@@ -7,6 +7,7 @@ import { TokenToTxid } from "./entity/TokenToTxid";
 import dataSource from "./data-source";
 import { components } from "./openapi/api";
 import { scriptPubKeyAddresses } from "./script-pub-key";
+import { normalizeOs } from "./push-identity";
 require("dotenv").config();
 const url = require("url");
 
@@ -84,7 +85,7 @@ async function processBlock(blockNum, sendQueueRepository: Repository<SendQueue>
       for (let payload of allPotentialPushPayloadsArray) {
         if (t2a.address === payload.address) {
           process.env.VERBOSE && console.log("enqueueing", payload);
-          payload.os = t2a.os === "android" ? "android" : "ios"; // hacky
+          payload.os = normalizeOs(t2a.os);
           payload.token = t2a.token;
           payload.type = 2;
           payload.badge = 1;
@@ -110,7 +111,7 @@ async function processBlock(blockNum, sendQueueRepository: Repository<SendQueue>
       type: 4,
       level: "transactions",
       token: t2txid.token,
-      os: t2txid.os === "ios" ? "ios" : "android",
+      os: normalizeOs(t2txid.os),
       badge: 1,
     };
 

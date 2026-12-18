@@ -7,7 +7,7 @@ const originalEnv = { ...process.env };
 
 describe("transports", () => {
   beforeEach(() => {
-    for (const name of Object.keys({ ...APNS, ...GOOGLE })) delete process.env[name];
+    for (const name of Object.keys({ ...APNS, ...GOOGLE, VAPID_PRIVATE_KEY: "" })) delete process.env[name];
   });
   afterEach(() => {
     process.env = { ...originalEnv };
@@ -41,6 +41,21 @@ describe("transports", () => {
     expect(transportEnabled("ios")).toBe(true);
     delete process.env.APNS_TOPIC;
     expect(transportEnabled("ios")).toBe(false);
+  });
+
+  it("enables UnifiedPush with a VAPID key alone", () => {
+    process.env.VAPID_PRIVATE_KEY = "key";
+    expect(transportEnabled("unifiedpush")).toBe(true);
+    expect(transportEnabled("ios")).toBe(false);
+    expect(anyTransportEnabled()).toBe(true);
+  });
+
+  it("refuses a VAPID key that is not one", () => {
+    process.env.VAPID_PRIVATE_KEY = "garbage";
+    expect(transportConfigError()).toBe("VAPID_PRIVATE_KEY is not a base64url P-256 private key");
+
+    process.env.VAPID_PRIVATE_KEY = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+    expect(transportConfigError()).toBeUndefined();
   });
 
   it("knows no other transports", () => {

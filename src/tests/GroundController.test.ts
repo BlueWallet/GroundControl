@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { DataSource } from "typeorm";
 import { Request, Response, NextFunction } from "express";
+import { createHash } from "node:crypto";
 
 // Mock TypeORM entities
 vi.mock("../entity/TokenToAddress", () => ({
@@ -64,7 +65,6 @@ vi.mock("../data-source", () => ({
   },
 }));
 
-// Mock crypto module using a factory function to ensure fresh instances
 // Mock dotenv
 vi.mock("dotenv", () => ({
   config: vi.fn(),
@@ -575,6 +575,71 @@ describe("GroundController", () => {
       expect(config.redacted).toBe(true);
     });
 
+    describe("UnifiedPush", () => {
+      const ENDPOINT = "https://ntfy.sh/upABCDEF123456?up=1";
+      const TOKEN = "e8a2c5bf0c3b9a2f0e0f2f4b1a6a2f6d1c9f3c1c4e7c2f8d9a0b1c2d3e4f5a6b";
+
+      beforeEach(() => {
+        process.env.VAPID_PRIVATE_KEY = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+      });
+
+      it("answers 400 when the server does not deliver to UnifiedPush", async () => {
+        delete process.env.VAPID_PRIVATE_KEY;
+        const token = createHash("sha256").update(ENDPOINT).digest("hex");
+        mockRequest.body = { token, os: "unifiedpush", enc: ENC, endpoint: ENDPOINT };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(400);
+        expect(mockResponse.send).toHaveBeenCalledWith("unifiedpush is not enabled");
+        expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      });
+
+      it("stores the endpoint with the key when the token is its hash", async () => {
+        const token = createHash("sha256").update(ENDPOINT).digest("hex");
+        mockRequest.body = { token, os: "unifiedpush", enc: ENC, endpoint: ENDPOINT };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockKeyRepository.insert).toHaveBeenCalledWith({ token, os: "unifiedpush", ...ENC, endpoint: ENDPOINT });
+        expect(mockResponse.status).toHaveBeenCalledWith(200);
+      });
+
+      it("answers 400 when the endpoint is missing or is not what the token is the hash of", async () => {
+        for (const endpoint of [undefined, ENDPOINT]) {
+          mockRequest.body = { token: TOKEN, os: "unifiedpush", enc: ENC, endpoint };
+          await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+          expect(mockResponse.status).toHaveBeenLastCalledWith(400);
+          expect(mockResponse.send).toHaveBeenLastCalledWith("invalid endpoint");
+        }
+        expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+        expect(mockRepository.save).not.toHaveBeenCalled();
+      });
+
+      it("answers 400 without a key, because there is no unencrypted delivery", async () => {
+        mockRequest.body = { token: TOKEN, os: "unifiedpush", level_all: true };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(400);
+        expect(mockResponse.send).toHaveBeenCalledWith("enc required");
+        expect(mockRepository.save).not.toHaveBeenCalled();
+      });
+
+      it("accepts later settings changes without the key", async () => {
+        mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC, endpoint: ENDPOINT });
+        mockRequest.body = { token: TOKEN, os: "unifiedpush", level_all: false };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(200);
+        expect(mockRepository.save).toHaveBeenCalledWith(expect.objectContaining({ level_all: false }));
+      });
+    });
+
+    it("answers 400 to a key for an os the sender would not look it up by", async () => {
+      for (const os of ["macos", "iOS", "UnifiedPush", "Android"]) {
+        mockRequest.body = { token: "test-token", os, enc: ENC };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status, os).toHaveBeenLastCalledWith(400);
+        expect(mockResponse.send, os).toHaveBeenLastCalledWith("invalid os");
+      }
+      expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
     it("keeps the legacy behaviour for a token without a key", async () => {
       const config = { token: "test-token", os: "ios", redacted: true };
       mockRepository.findOneBy.mockResolvedValue(config);
@@ -800,6 +865,20 @@ describe("GroundController", () => {
 
       expect(result.last_processed_block).toBe(0);
       expect(result.send_queue_size).toBe(0);
+      expect(result.vapid_public_key).toBeUndefined();
+    });
+
+    it("should report the VAPID public key when UnifiedPush is configured", async () => {
+      process.env.VAPID_PRIVATE_KEY = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+      mockConnection.getRepository.mockReturnValueOnce({ findOneBy: vi.fn().mockResolvedValue(null) }).mockReturnValueOnce({ count: vi.fn().mockResolvedValue(0) });
+      mockConnection.createQueryBuilder.mockReturnValueOnce({
+        where: vi.fn().mockReturnThis(),
+        getCount: vi.fn().mockResolvedValue(0),
+      });
+
+      const result = await groundController.ping({} as Request, mockResponse as Response, mockNext);
+
+      expect(result.vapid_public_key).toBe("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8");
     });
   });
 });

@@ -75,4 +75,24 @@ describe("planDelivery", () => {
   it("drops a malformed notification for a keyed token", () => {
     expect(planDelivery({ type: 2, sat: 1, txid: "aa", token: "T", os: "ios" }, false, KEY, NOW)).toBeNull();
   });
+
+  describe("for UnifiedPush, which has no plain path", () => {
+    const upPayload = { ...payload, os: "unifiedpush" };
+
+    it("encrypts the content", () => {
+      const delivery: any = planDelivery(upPayload, false, KEY, NOW);
+      expect(JSON.parse(decrypt(delivery.encrypted.body).toString("utf8")).address).toBe("bc1qtest");
+    });
+
+    it("encrypts the contentless message when redacted", () => {
+      const delivery: any = planDelivery(upPayload, true, KEY, NOW);
+      expect(JSON.parse(decrypt(delivery.encrypted.body).toString("utf8"))).toEqual({ v: 1, type: 5, ts: 1766000000, text: "You have a new notification" });
+    });
+
+    it("sends nothing without a key or when encryption fails", () => {
+      expect(planDelivery(upPayload, false, null, NOW)).toBeNull();
+      expect(planDelivery(upPayload, true, null, NOW)).toBeNull();
+      expect(planDelivery(upPayload, false, badKey, NOW)).toBeNull();
+    });
+  });
 });

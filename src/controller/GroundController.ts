@@ -11,11 +11,13 @@ import { KeyValue } from "../entity/KeyValue";
 import dataSource from "../data-source";
 import { paths, components } from "../openapi/api";
 import { ADDRESS_IGNORE_LIST } from "../address-ignore-list";
-import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, PUSH_IDENTITY_REJECT_MESSAGE, pushIdentityFitsStorage } from "../push-identity";
+import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, normalizeOs, PUSH_IDENTITY_REJECT_MESSAGE, pushIdentityFitsStorage } from "../push-identity";
 import { ENQUEUE_MAX_BYTES, LIGHTNING_MEMO_MAX_LENGTH, NOTIFICATION_PAYLOAD_REJECT_MESSAGE, NOTIFICATION_PAYLOAD_TOO_LONG_MESSAGE, notificationPayloadIsSendable } from "../notification-payload";
 import { loadSentTxs } from "../sent-txs";
 import { parseEncKey, registerTokenKey } from "../token-key";
-import { anyTransportEnabled } from "../transports";
+import { anyTransportEnabled, transportEnabled } from "../transports";
+import { parseEndpoint } from "../endpoint-guard";
+import { vapidPublicKey } from "../vapid";
 require("dotenv").config();
 const pck = require("../../package.json");
 if (!process.env.JAWSDB_MARIA_URL || !anyTransportEnabled()) {
@@ -239,7 +241,7 @@ export class GroundController {
         badge: 1,
         type: 1,
         level: "transactions",
-        os: tokenToHash.os === "android" ? "android" : "ios", //hacky
+        os: normalizeOs(tokenToHash.os),
         token: tokenToHash.token,
         hash,
         memo,
@@ -271,6 +273,7 @@ export class GroundController {
       send_queue_size,
       sent_24h,
       ...(sent_txs ? { sent_txs } : {}),
+      ...(vapidPublicKey() ? { vapid_public_key: vapidPublicKey() } : {}),
     };
 
     return serverInfo;
@@ -284,6 +287,29 @@ export class GroundController {
     if (encKey === null) {
       response.status(400).send("invalid enc");
       return;
+    }
+    if (encKey && body.os !== normalizeOs(body.os)) {
+      // the sender looks the key up by the normalized os; under any other spelling it would never be found
+      response.status(400).send("invalid os");
+      return;
+    }
+    let endpoint: string | undefined;
+    if (body.os === "unifiedpush") {
+      if (!transportEnabled("unifiedpush")) {
+        response.status(400).send("unifiedpush is not enabled");
+        return;
+      }
+      // this transport has no unencrypted path, so a token is of no use without a key and the endpoint to deliver to
+      if (encKey) {
+        endpoint = parseEndpoint(body.endpoint, body.token);
+        if (!endpoint) {
+          response.status(400).send("invalid endpoint");
+          return;
+        }
+      } else if (!(await this.tokenKeyRepository.findOneBy({ token: body.token, os: body.os }))) {
+        response.status(400).send("enc required");
+        return;
+      }
     }
     let tokenConfig = await this.tokenConfigurationRepository.findOneBy({ token: body.token, os: body.os });
     if (!tokenConfig) {
@@ -301,7 +327,7 @@ export class GroundController {
     }
 
     if (encKey) {
-      if ((await registerTokenKey(this.tokenKeyRepository, body.token, body.os, encKey)) === "conflict") {
+      if ((await registerTokenKey(this.tokenKeyRepository, body.token, body.os, encKey, endpoint)) === "conflict") {
         response.status(409).send("encryption key conflict");
         return;
       }

@@ -1,5 +1,6 @@
 import { Entity, Column, PrimaryGeneratedColumn, Index } from "typeorm";
 import { PUSH_IDENTITY_MAX_LENGTH } from "../push-identity";
+import { ENDPOINT_MAX_LENGTH } from "../endpoint-guard";
 
 /**
  * Encryption key of a device. Lives in its own table and not in TokenConfiguration: with `synchronize: true`
@@ -25,6 +26,9 @@ export class TokenKey {
 
   @Column({ length: 22, comment: "RFC 8291 auth secret, base64url" })
   auth: string;
+
+  @Column({ type: "varchar", length: ENDPOINT_MAX_LENGTH, nullable: true, comment: "UnifiedPush endpoint the token is the SHA-256 of" })
+  endpoint: string | null;
 
   @Column({ type: "timestamp", default: () => "CURRENT_TIMESTAMP" })
   created: Date;

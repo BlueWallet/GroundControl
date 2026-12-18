@@ -132,7 +132,8 @@ dataSource
       }
 
       // redacted: user wants to hide contents from apple/google. a token with a key gets ciphertext instead
-      const delivery = planDelivery(payload, !!tokenConfig.redacted, await tokenKeyRepository.findOneBy({ os: payload.os, token: payload.token }), Date.now());
+      const tokenKey = await tokenKeyRepository.findOneBy({ os: payload.os, token: payload.token });
+      const delivery = planDelivery(payload, !!tokenConfig.redacted, tokenKey, Date.now());
       if (!delivery) {
         console.warn(`dropping send_queue id=${record.id}: nothing to send`);
         await sendQueueRepository.remove(record);
@@ -156,7 +157,7 @@ dataSource
         const apnsJwt = payload.os === "ios" ? GroundControlToMajorTom.getApnsJwtToken() : "";
         if ("encrypted" in delivery) {
           process.env.VERBOSE && console.log("pushing encrypted to token", payload.token, payload.os);
-          await GroundControlToMajorTom.pushEncrypted(connection, serverKey, apnsJwt, payload, delivery.encrypted);
+          await GroundControlToMajorTom.pushEncrypted(connection, serverKey, apnsJwt, { token: payload.token, os: payload.os, endpoint: tokenKey.endpoint }, delivery.encrypted);
           await sendQueueRepository.remove(record);
           continue;
         }

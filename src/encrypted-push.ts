@@ -26,9 +26,13 @@ export function prepareEncryptedPush(payload: Record<string, unknown>, key: { p2
  */
 export function planDelivery(payload: Record<string, unknown>, redacted: boolean, key: { p256dh: string; auth: string } | null, nowMs: number): { encrypted: EncryptedPush } | { plain: Record<string, unknown> } | null {
   const generic = { type: 5, text: "You have a new notification", token: payload.token, os: payload.os, level: "transactions" };
-  if (redacted) return { plain: generic };
-  if (!key) return { plain: payload };
-  if (!notificationPayloadIsSendable(payload)) return null;
-  const encrypted = prepareEncryptedPush(payload, key, nowMs);
-  return encrypted ? { encrypted } : { plain: generic };
+  // UnifiedPush goes through a server of somebody's choice, so it has no plain path at all
+  const encryptedOnly = payload.os === "unifiedpush";
+  if (redacted && !encryptedOnly) return { plain: generic };
+  if (!key) return encryptedOnly ? null : { plain: payload };
+  const content = redacted ? generic : payload;
+  if (!notificationPayloadIsSendable(content)) return null;
+  const encrypted = prepareEncryptedPush(content, key, nowMs);
+  if (encrypted) return { encrypted };
+  return encryptedOnly ? null : { plain: generic };
 }

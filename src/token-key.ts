@@ -28,9 +28,9 @@ export function parseEncKey(enc: unknown): EncKey | null {
  * A key is set once per token and never replaced: Apple and Google know the token too, so anything
  * that lets a device change the key would let them do the same. The unique index makes it atomic.
  */
-export async function registerTokenKey(repository: TokenKeyRepository, token: string, os: string, key: EncKey): Promise<"stored" | "same" | "conflict"> {
+export async function registerTokenKey(repository: TokenKeyRepository, token: string, os: string, key: EncKey, endpoint?: string): Promise<"stored" | "same" | "conflict"> {
   try {
-    await repository.insert({ token, os, v: key.v, p256dh: key.p256dh, auth: key.auth });
+    await repository.insert({ token, os, v: key.v, p256dh: key.p256dh, auth: key.auth, ...(endpoint ? { endpoint } : {}) });
     return "stored";
   } catch (error) {
     if (error?.code !== "ER_DUP_ENTRY") throw error;

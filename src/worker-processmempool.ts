@@ -6,6 +6,7 @@ import dataSource from "./data-source";
 import { components } from "./openapi/api";
 import { LruCache } from "./lru-cache";
 import { scriptPubKeyAddresses } from "./script-pub-key";
+import { normalizeOs } from "./push-identity";
 require("dotenv").config();
 const url = require("url");
 
@@ -102,7 +103,7 @@ async function processMempool() {
         for (let payload of allPotentialPushPayloadsArray) {
           if (t2a.address === payload.address) {
             process.env.VERBOSE && console.log("enqueueing", payload);
-            payload.os = t2a.os === "android" ? "android" : "ios"; // hacky
+            payload.os = normalizeOs(t2a.os);
             payload.token = t2a.token;
             payload.type = 3;
             payload.level = "transactions";
