@@ -7,6 +7,7 @@ import { TokenToTxid } from "../entity/TokenToTxid";
 import { components } from "../openapi/api";
 import { StringUtils } from "../utils/stringUtils";
 import { assertNotificationPayloadIsSendable } from "../notification-payload";
+import { anyTransportEnabled, transportEnabled } from "../transports";
 const jwt = require("jsonwebtoken");
 const http2 = require("http2");
 require("dotenv").config();
@@ -14,17 +15,20 @@ require("dotenv").config();
 const MARIADB_TEXT_MAX_BYTES = 65535;
 const LOG_PREVIEW_LENGTH = 1024;
 
-if (!process.env.APNS_P8 || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_KEY_FILE || !process.env.GOOGLE_PROJECT_ID) {
+if (!anyTransportEnabled()) {
   console.error("not all env variables set");
   process.exit();
 }
 
-const keyFileStr = Buffer.from(process.env.GOOGLE_KEY_FILE, "hex").toString("ascii");
-require("fs").writeFileSync("/tmp/google_key_file.json", keyFileStr, { encoding: "ascii" });
-const auth = new GoogleAuth({
-  keyFile: "/tmp/google_key_file.json",
-  scopes: "https://www.googleapis.com/auth/cloud-platform",
-});
+let auth: GoogleAuth;
+if (transportEnabled("android")) {
+  const keyFileStr = Buffer.from(process.env.GOOGLE_KEY_FILE, "hex").toString("ascii");
+  require("fs").writeFileSync("/tmp/google_key_file.json", keyFileStr, { encoding: "ascii" });
+  auth = new GoogleAuth({
+    keyFile: "/tmp/google_key_file.json",
+    scopes: "https://www.googleapis.com/auth/cloud-platform",
+  });
+}
 
 /**
  * Since we cant attach any code to openapi schema definition, this is a repository of transforming pushnotification object

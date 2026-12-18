@@ -15,9 +15,10 @@ import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, PUSH_I
 import { ENQUEUE_MAX_BYTES, LIGHTNING_MEMO_MAX_LENGTH, NOTIFICATION_PAYLOAD_REJECT_MESSAGE, NOTIFICATION_PAYLOAD_TOO_LONG_MESSAGE, notificationPayloadIsSendable } from "../notification-payload";
 import { loadSentTxs } from "../sent-txs";
 import { parseEncKey, registerTokenKey } from "../token-key";
+import { anyTransportEnabled } from "../transports";
 require("dotenv").config();
 const pck = require("../../package.json");
-if (!process.env.JAWSDB_MARIA_URL || !process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_PROJECT_ID) {
+if (!process.env.JAWSDB_MARIA_URL || !anyTransportEnabled()) {
   console.error("not all env variables set");
   process.exit();
 }

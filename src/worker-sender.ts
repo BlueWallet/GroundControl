@@ -9,9 +9,10 @@ import { components } from "./openapi/api";
 import { isDataTooLongError, PUSH_IDENTITY_MAX_LENGTH, pushIdentityFitsStorage } from "./push-identity";
 import { MalformedNotificationError, notificationPayloadIsSendable } from "./notification-payload";
 import { planDelivery } from "./encrypted-push";
+import { transportConfigError, transportEnabled } from "./transports";
 require("dotenv").config();
-if (!process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_PROJECT_ID) {
-  console.error("not all env variables set");
+if (transportConfigError()) {
+  console.error("not all env variables set:", transportConfigError());
   process.exit();
 }
 
@@ -81,6 +82,12 @@ dataSource
         continue;
       }
 
+      if (!transportEnabled(payload.os)) {
+        console.warn(`dropping send_queue id=${record.id}: no transport for os ${payload.os}`);
+        await sendQueueRepository.remove(record);
+        continue;
+      }
+
       let tokenConfig = await tokenConfigurationRepository.findOneBy({ os: payload.os, token: payload.token });
       if (!tokenConfig) {
         tokenConfig = new TokenConfiguration();
@@ -144,9 +151,12 @@ dataSource
         process.exit(2);
       }, 21000);
       try {
+        // only the credentials of the transport in use: the other one may be not configured at all
+        const serverKey = payload.os === "android" ? await GroundControlToMajorTom.getGoogleCredentials() : "";
+        const apnsJwt = payload.os === "ios" ? GroundControlToMajorTom.getApnsJwtToken() : "";
         if ("encrypted" in delivery) {
           process.env.VERBOSE && console.log("pushing encrypted to token", payload.token, payload.os);
-          await GroundControlToMajorTom.pushEncrypted(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload, delivery.encrypted);
+          await GroundControlToMajorTom.pushEncrypted(connection, serverKey, apnsJwt, payload, delivery.encrypted);
           await sendQueueRepository.remove(record);
           continue;
         }
@@ -154,31 +164,31 @@ dataSource
           case 2:
             payload = <components["schemas"]["PushNotificationOnchainAddressGotPaid"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushOnchainAddressWasPaid(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushOnchainAddressWasPaid(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 3:
             payload = <components["schemas"]["PushNotificationOnchainAddressGotUnconfirmedTransaction"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushOnchainAddressGotUnconfirmedTransaction(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushOnchainAddressGotUnconfirmedTransaction(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 1:
             payload = <components["schemas"]["PushNotificationLightningInvoicePaid"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushLightningInvoicePaid(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushLightningInvoicePaid(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 4:
             payload = <components["schemas"]["PushNotificationTxidGotConfirmed"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushOnchainTxidGotConfirmed(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushOnchainTxidGotConfirmed(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 5:
             payload = <components["schemas"]["PushNotificationMessage"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushMessage(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushMessage(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           default:
