@@ -4,6 +4,7 @@ import { TokenToAddress } from "../entity/TokenToAddress";
 import { TokenToHash } from "../entity/TokenToHash";
 import { TokenToTxid } from "../entity/TokenToTxid";
 import { TokenConfiguration } from "../entity/TokenConfiguration";
+import { TokenKey } from "../entity/TokenKey";
 import { SendQueue } from "../entity/SendQueue";
 import { PushLog } from "../entity/PushLog";
 import { KeyValue } from "../entity/KeyValue";
@@ -13,6 +14,7 @@ import { ADDRESS_IGNORE_LIST } from "../address-ignore-list";
 import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, PUSH_IDENTITY_REJECT_MESSAGE, pushIdentityFitsStorage } from "../push-identity";
 import { ENQUEUE_MAX_BYTES, LIGHTNING_MEMO_MAX_LENGTH, NOTIFICATION_PAYLOAD_REJECT_MESSAGE, NOTIFICATION_PAYLOAD_TOO_LONG_MESSAGE, notificationPayloadIsSendable } from "../notification-payload";
 import { loadSentTxs } from "../sent-txs";
+import { parseEncKey, registerTokenKey } from "../token-key";
 require("dotenv").config();
 const pck = require("../../package.json");
 if (!process.env.JAWSDB_MARIA_URL || !process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_PROJECT_ID) {
@@ -27,6 +29,7 @@ export class GroundController {
   private _tokenToHashRepository;
   private _tokenToTxidRepository;
   private _tokenConfigurationRepository;
+  private _tokenKeyRepository;
   private _sendQueueRepository;
   private _connection: DataSource;
 
@@ -67,6 +70,15 @@ export class GroundController {
 
     this._tokenConfigurationRepository = this._connection.getRepository(TokenConfiguration);
     return this._tokenConfigurationRepository;
+  }
+
+  get tokenKeyRepository() {
+    if (this._tokenKeyRepository) {
+      return this._tokenKeyRepository;
+    }
+
+    this._tokenKeyRepository = this._connection.getRepository(TokenKey);
+    return this._tokenKeyRepository;
   }
 
   get sendQueueRepository() {
@@ -267,6 +279,11 @@ export class GroundController {
     const body: paths["/setTokenConfiguration"]["post"]["requestBody"]["content"]["application/json"] = request.body;
     if (this.rejectIfPushIdentityDoesNotFit(response, body?.os, body?.token)) return;
     if (this.rejectIfOptionalColumnTooLong(response, body?.lang) || this.rejectIfOptionalColumnTooLong(response, body?.app_version)) return;
+    const encKey = typeof body.enc === "undefined" ? undefined : parseEncKey(body.enc);
+    if (encKey === null) {
+      response.status(400).send("invalid enc");
+      return;
+    }
     let tokenConfig = await this.tokenConfigurationRepository.findOneBy({ token: body.token, os: body.os });
     if (!tokenConfig) {
       tokenConfig = new TokenConfiguration();
@@ -282,6 +299,18 @@ export class GroundController {
       }
     }
 
+    if (encKey) {
+      if ((await registerTokenKey(this.tokenKeyRepository, body.token, body.os, encKey)) === "conflict") {
+        response.status(409).send("encryption key conflict");
+        return;
+      }
+    } else if (tokenConfig.redacted && typeof body.redacted !== "undefined" && !body.redacted && (await this.tokenKeyRepository.findOneBy({ token: body.token, os: body.os }))) {
+      // a device that lost its key asked for contentless pushes. only the key holder may turn the content
+      // back on, otherwise Apple or Google could do that and read what the lost key was protecting
+      response.status(403).send("redacted cannot be disabled");
+      return;
+    }
+
     if (typeof body.level_all !== "undefined") tokenConfig.level_all = !!body.level_all;
     if (typeof body.level_transactions !== "undefined") tokenConfig.level_transactions = !!body.level_transactions;
     if (typeof body.level_price !== "undefined") tokenConfig.level_price = !!body.level_price;
@@ -293,7 +322,9 @@ export class GroundController {
     tokenConfig.last_online = new Date();
 
     await this.tokenConfigurationRepository.save(tokenConfig);
-    response.status(200).send("");
+    // a server that does not know about encryption answers a request with a key the same way as any other.
+    // this is how the device tells that its key was taken, and that hiding the content is now its own job
+    response.status(200).send(encKey ? { encrypted: true } : "");
   }
 
   async enqueue(request: Request, response: Response, next: NextFunction) {

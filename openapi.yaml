@@ -131,9 +131,17 @@ paths:
                       type: "string"
                     os:
                       type: "string"
+                    enc:
+                      $ref: "#/components/schemas/EncryptionKey"
       responses:
         "200":
-          description: OK
+          description: 'OK. The body is `{ "encrypted": true }` when the request carried `enc` and the token has that key, empty otherwise'
+        "400":
+          description: "`enc` is malformed"
+        "403":
+          description: "`redacted` can be turned off for a token that has an encryption key only together with that same key"
+        "409":
+          description: "this token already has a different encryption key. Nothing was changed"
 
   /enqueue:
     post:
@@ -216,6 +224,24 @@ components:
           type: "string"
         app_version:
           type: "string"
+
+    EncryptionKey:
+      description: "Key of the device for RFC 8291 encryption. Once a token has it, every notification to that token is encrypted. It is set once per token, cannot be replaced and is never returned"
+      type: "object"
+      required:
+        - v
+        - p256dh
+        - auth
+      properties:
+        v:
+          type: "integer"
+          enum: [1]
+        p256dh:
+          type: "string"
+          description: "P-256 public key, uncompressed (65 bytes), base64url without padding"
+        auth:
+          type: "string"
+          description: "auth secret (16 bytes), base64url without padding"
 
     LightningInvoiceSettledNotification:
       description: object thats posted to GroundControl to notify end-user that his specific invoice was paid by someone

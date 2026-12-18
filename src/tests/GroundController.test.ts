@@ -28,6 +28,9 @@ vi.mock("../entity/TokenConfiguration", () => ({
     last_online: Date = new Date();
   },
 }));
+vi.mock("../entity/TokenKey", () => ({
+  TokenKey: class TokenKey {},
+}));
 vi.mock("../entity/SendQueue", () => ({
   SendQueue: class SendQueue {},
 }));
@@ -62,13 +65,6 @@ vi.mock("../data-source", () => ({
 }));
 
 // Mock crypto module using a factory function to ensure fresh instances
-vi.mock("crypto", () => ({
-  createHash: vi.fn().mockReturnValue({
-    update: vi.fn().mockReturnThis(),
-    digest: vi.fn().mockReturnValue("6c60f404f8167a38fc70eaf8c17cd92e60f96e3f9dd9b6b5d3b9b5d5c5b5a5a5"),
-  }),
-}));
-
 // Mock dotenv
 vi.mock("dotenv", () => ({
   config: vi.fn(),
@@ -96,6 +92,7 @@ describe("GroundController", () => {
   let mockDataSource: DataSource;
   let mockRepository: any;
   let mockQueryBuilder: any;
+  let mockKeyRepository: any;
   let groundController: any;
   let mockRequest: Partial<Request>;
   let mockResponse: Partial<Response>;
@@ -171,6 +168,8 @@ describe("GroundController", () => {
     (groundController as any)._tokenToTxidRepository = mockRepository;
     (groundController as any)._tokenConfigurationRepository = mockRepository;
     (groundController as any)._sendQueueRepository = mockRepository;
+    mockKeyRepository = { insert: vi.fn().mockResolvedValue({}), findOneBy: vi.fn().mockResolvedValue(null) };
+    (groundController as any)._tokenKeyRepository = mockKeyRepository;
   });
 
   afterEach(() => {
@@ -496,6 +495,95 @@ describe("GroundController", () => {
       mockRepository.save.mockRejectedValueOnce(dbError);
 
       await expect(groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext)).rejects.toThrow("Connection lost");
+    });
+
+    const ENC = { v: 1, p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", auth: "BTBZMqHH6r4Tts7J_aSIgg" };
+    const dup = Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" });
+
+    it("stores the first key and answers 200", async () => {
+      mockRepository.findOneBy.mockResolvedValue({ token: "test-token", os: "ios", redacted: true });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockKeyRepository.insert).toHaveBeenCalledWith({ token: "test-token", os: "ios", ...ENC });
+      expect(mockRepository.save).toHaveBeenCalledWith(expect.objectContaining({ redacted: false }));
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      // the device learns from the answer that the key was taken; an older server answers with an empty body
+      expect(mockResponse.send).toHaveBeenCalledWith({ encrypted: true });
+    });
+
+    it("answers 400 for a malformed key and saves nothing", async () => {
+      mockRequest.body = { token: "test-token", os: "ios", enc: { v: 1, p256dh: "x", auth: "y" } };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(400);
+      expect(mockResponse.send).toHaveBeenCalledWith("invalid enc");
+      expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("answers 409 for a different key and changes nothing", async () => {
+      const config = { token: "test-token", os: "ios", level_all: true, redacted: false };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.insert.mockRejectedValue(dup);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC, auth: "AAAAAAAAAAAAAAAAAAAAAA" });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, level_all: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(409);
+      expect(mockResponse.send).toHaveBeenCalledWith("encryption key conflict");
+      expect(config.level_all).toBe(true);
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("is idempotent when the first registration is repeated", async () => {
+      mockRepository.findOneBy.mockResolvedValue({ token: "test-token", os: "ios", redacted: false });
+      mockKeyRepository.insert.mockRejectedValue(dup);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+    });
+
+    it("refuses to disable redacted for a keyed token without the key", async () => {
+      const config = { token: "test-token", os: "ios", redacted: true };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(403);
+      expect(mockResponse.send).toHaveBeenCalledWith("redacted cannot be disabled");
+      expect(config.redacted).toBe(true);
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("disables redacted for a keyed token when the same key is presented", async () => {
+      const config = { token: "test-token", os: "ios", redacted: true };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.insert.mockRejectedValue(dup);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(config.redacted).toBe(false);
+    });
+
+    it("lets anyone enable redacted for a keyed token", async () => {
+      const config = { token: "test-token", os: "ios", redacted: false };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", redacted: true };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(config.redacted).toBe(true);
+    });
+
+    it("keeps the legacy behaviour for a token without a key", async () => {
+      const config = { token: "test-token", os: "ios", redacted: true };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockRequest.body = { token: "test-token", os: "ios", redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(config.redacted).toBe(false);
+      expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      expect(mockResponse.send).toHaveBeenCalledWith("");
     });
   });
 
