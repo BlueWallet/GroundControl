@@ -550,6 +550,37 @@ describe("GroundController", () => {
       expect(mockResponse.status).toHaveBeenCalledWith(400);
       expect(mockResponse.send).toHaveBeenCalledWith("notification missing required field");
     });
+
+    it("accepts 4096 bytes of queued JSON and rejects one byte more", async () => {
+      const body = { type: 5, os: "android", token: "test-token", text: "é".repeat(1500) };
+      body.text += "A".repeat(4096 - Buffer.byteLength(JSON.stringify(body)));
+      await groundController.enqueue({ body }, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(mockRepository.save).toHaveBeenCalledWith({ data: JSON.stringify(body) });
+
+      body.text += "A";
+      await groundController.enqueue({ body }, mockResponse, mockNext);
+
+      expect(mockRepository.save).toHaveBeenCalledTimes(1);
+      expect(mockResponse.status).toHaveBeenLastCalledWith(400);
+      expect(mockResponse.send).toHaveBeenCalledWith("notification too long");
+    });
+  });
+
+  describe("lightningInvoiceGotSettled", () => {
+    it.each([
+      ["M".repeat(254) + "😀more", "M".repeat(254) + "😀"],
+      ["coffee", "coffee"],
+      [{ invalid: true }, undefined],
+    ])("keeps up to 255 Unicode code points from a string memo (case %#)", async (memo, expected) => {
+      mockRepository.find.mockResolvedValue([{ token: "test-token", os: "android" }]);
+      mockRequest = { body: { hash: "abc123", amt_paid_sat: 1000, memo } };
+
+      await groundController.lightningInvoiceGotSettled(mockRequest, mockResponse, mockNext);
+
+      expect(JSON.parse(mockRepository.save.mock.calls[0][0].data).memo).toBe(expected);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+    });
   });
 
   describe("getTokenConfiguration", () => {

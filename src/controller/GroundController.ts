@@ -11,7 +11,7 @@ import dataSource from "../data-source";
 import { paths, components } from "../openapi/api";
 import { ADDRESS_IGNORE_LIST } from "../address-ignore-list";
 import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, PUSH_IDENTITY_REJECT_MESSAGE, pushIdentityFitsStorage } from "../push-identity";
-import { NOTIFICATION_PAYLOAD_REJECT_MESSAGE, notificationPayloadIsSendable } from "../notification-payload";
+import { ENQUEUE_MAX_BYTES, LIGHTNING_MEMO_MAX_LENGTH, NOTIFICATION_PAYLOAD_REJECT_MESSAGE, NOTIFICATION_PAYLOAD_TOO_LONG_MESSAGE, notificationPayloadIsSendable } from "../notification-payload";
 import { loadSentTxs } from "../sent-txs";
 require("dotenv").config();
 const pck = require("../../package.json");
@@ -212,6 +212,7 @@ export class GroundController {
     }
 
     const hash = String(body.hash);
+    const memo = typeof body.memo === "string" ? Array.from(body.memo).slice(0, LIGHTNING_MEMO_MAX_LENGTH).join("") : undefined;
 
     const tokenToHashAll = await this.tokenToHashRepository.find({
       where: {
@@ -228,7 +229,7 @@ export class GroundController {
         os: tokenToHash.os === "android" ? "android" : "ios", //hacky
         token: tokenToHash.token,
         hash,
-        memo: body.memo,
+        memo,
       };
 
       await this.sendQueueRepository.save({
@@ -245,10 +246,7 @@ export class GroundController {
     const keyVal = await keyValueRepository.findOneBy({ key: LAST_PROCESSED_BLOCK });
     const send_queue_size = await sendQueueRepository.count();
 
-    const sent_24h = await this._connection
-      .createQueryBuilder(PushLog, "PushLog")
-      .where("PushLog.created >= NOW() - INTERVAL 24 HOUR AND PushLog.success = :success", { success: true })
-      .getCount();
+    const sent_24h = await this._connection.createQueryBuilder(PushLog, "PushLog").where("PushLog.created >= NOW() - INTERVAL 24 HOUR AND PushLog.success = :success", { success: true }).getCount();
     const sent_txs = await loadSentTxs(this._connection);
 
     const serverInfo: paths["/ping"]["get"]["responses"]["200"]["content"]["application/json"] = {
@@ -306,10 +304,14 @@ export class GroundController {
       return;
     }
 
+    const data = JSON.stringify(body);
+    if (Buffer.byteLength(data) > ENQUEUE_MAX_BYTES) {
+      response.status(400).send(NOTIFICATION_PAYLOAD_TOO_LONG_MESSAGE);
+      return;
+    }
+
     process.env.VERBOSE && console.log("enqueueing", body);
-    await this.sendQueueRepository.save({
-      data: JSON.stringify(body),
-    });
+    await this.sendQueueRepository.save({ data });
     response.status(200).send("");
   }
 
