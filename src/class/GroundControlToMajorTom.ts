@@ -11,6 +11,9 @@ const jwt = require("jsonwebtoken");
 const http2 = require("http2");
 require("dotenv").config();
 
+const MARIADB_TEXT_MAX_BYTES = 65535;
+const LOG_PREVIEW_LENGTH = 1024;
+
 if (!process.env.APNS_P8 || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_KEY_FILE || !process.env.GOOGLE_PROJECT_ID) {
   console.error("not all env variables set");
   process.exit();
@@ -229,14 +232,14 @@ export class GroundControlToMajorTom {
   }
 
   protected static async _pushToApns(dataSource: DataSource, apnsP8: string, token: string, apnsPayload: object, pushNotification: components["schemas"]["PushNotificationBase"], collapseId): Promise<void> {
-    return new Promise(function (resolve) {
-      // we pass some of the notification properties as data properties to FCM payload:
-      for (let dataKey of Object.keys(pushNotification)) {
-        if (["token", "os", "badge", "level"].includes(dataKey)) continue;
-        apnsPayload["data"][dataKey] = pushNotification[dataKey];
-      }
-      const client = http2.connect("https://api.push.apple.com");
-      client.on("error", (err) => console.error(err));
+    for (const dataKey of Object.keys(pushNotification)) {
+      if (["token", "os", "badge", "level"].includes(dataKey)) continue;
+      apnsPayload["data"][dataKey] = pushNotification[dataKey];
+    }
+    const payload = JSON.stringify(apnsPayload);
+    const client = http2.connect("https://api.push.apple.com");
+    client.on("error", (err) => console.error(err));
+    const response = await new Promise<Record<string, unknown>>((resolve) => {
       const headers = {
         ":method": "POST",
         "apns-topic": process.env.APNS_TOPIC,
@@ -248,29 +251,13 @@ export class GroundControlToMajorTom {
       };
       const request = client.request(headers);
 
-      let responseJson = {};
-      request.on("response", (headers, flags) => {
-        for (const name in headers) {
-          responseJson[name] = headers[name];
-        }
+      let responseHeaders = {};
+      request.on("response", (headers) => {
+        responseHeaders = headers;
       });
       request.on("error", (err) => {
         console.error("Apple push error:", err);
-
-        const responseJson = {};
-        responseJson["error"] = err;
-        client.close();
-
-        const PushLogRepository = dataSource.getRepository(PushLog);
-        PushLogRepository.save({
-          token: token,
-          os: "ios",
-          payload: JSON.stringify(apnsPayload),
-          response: JSON.stringify(responseJson),
-          success: responseJson[":status"] === 200,
-        });
-
-        resolve();
+        resolve({ error: err });
       });
 
       request.setEncoding("utf8");
@@ -279,28 +266,17 @@ export class GroundControlToMajorTom {
       request.on("data", (chunk) => {
         data += chunk;
       });
-      request.write(JSON.stringify(apnsPayload));
-      request.on("end", () => {
-        if (Object.keys(responseJson).length === 0) {
-          return;
-        }
-        responseJson["data"] = data;
-        client.close();
-
-        GroundControlToMajorTom.processApnsResponse(dataSource, responseJson, token);
-
-        const PushLogRepository = dataSource.getRepository(PushLog);
-        PushLogRepository.save({
-          token: token,
-          os: "ios",
-          payload: JSON.stringify(apnsPayload),
-          response: JSON.stringify(responseJson),
-          success: responseJson[":status"] === 200,
-        });
-
-        resolve();
-      });
-      request.end();
+      request.on("end", () => resolve({ ...responseHeaders, data }));
+      request.end(payload);
+    });
+    client.close();
+    GroundControlToMajorTom.processApnsResponse(dataSource, response, token);
+    await GroundControlToMajorTom.savePushLog(dataSource, {
+      token,
+      os: "ios",
+      payload,
+      response: JSON.stringify(response),
+      success: response[":status"] === 200,
     });
   }
 
@@ -323,7 +299,7 @@ export class GroundControlToMajorTom {
       body: JSON.stringify(Object.assign({}, fcmPayload)),
     });
 
-    let responseText: string;
+    let responseText = "";
     try {
       responseText = await rawResponse.text();
     } catch (error) {
@@ -334,14 +310,33 @@ export class GroundControlToMajorTom {
 
     const success = GroundControlToMajorTom.processFcmResponse(dataSource, responseText, token);
 
-    const PushLogRepository = dataSource.getRepository(PushLog);
-    await PushLogRepository.save({
+    await GroundControlToMajorTom.savePushLog(dataSource, {
       token: token,
       os: "android",
       payload: JSON.stringify(fcmPayload),
       response: responseText,
       success,
     });
+  }
+
+  private static async savePushLog(dataSource: DataSource, row: Omit<PushLog, "id" | "created">): Promise<void> {
+    for (const field of ["payload", "response"] as const) {
+      const text = row[field];
+      if (Buffer.byteLength(text) <= MARIADB_TEXT_MAX_BYTES) continue;
+
+      // Keep the payload structure and metadata when shortening the message is enough.
+      if (field === "payload") {
+        row.payload = JSON.stringify(JSON.parse(text), (_, value) => {
+          if (typeof value !== "string" || value.length <= LOG_PREVIEW_LENGTH) return value;
+          return Array.from(value).slice(0, LOG_PREVIEW_LENGTH).join("") + "…";
+        });
+        if (Buffer.byteLength(row.payload) <= MARIADB_TEXT_MAX_BYTES) continue;
+      }
+
+      // Many small fields or an oversized provider response can also exceed TEXT.
+      row[field] = JSON.stringify({ truncated: true, preview: text.slice(0, LOG_PREVIEW_LENGTH) });
+    }
+    await dataSource.getRepository(PushLog).save(row);
   }
 
   static async killDeadToken(dataSource: DataSource, token: string) {

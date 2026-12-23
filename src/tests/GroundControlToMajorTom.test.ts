@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { EventEmitter } from "events";
 import { DataSource } from "typeorm";
 import { components } from "../openapi/api";
 
@@ -19,12 +20,8 @@ vi.mock("../entity/TokenToTxid", () => ({
 // Mock dependencies
 vi.mock("google-auth-library");
 vi.mock("jsonwebtoken");
-vi.mock("http2");
 vi.mock("dotenv", () => ({
   config: vi.fn(),
-}));
-vi.mock("fs", () => ({
-  writeFileSync: vi.fn(),
 }));
 
 // Mock environment variables
@@ -74,6 +71,8 @@ describe("GroundControlToMajorTom", () => {
     global.fetch = vi.fn();
 
     // Dynamically import the class after setting up environment
+    // The sender uses require("fs"), which vi.mock does not intercept.
+    vi.spyOn(require("fs"), "writeFileSync").mockImplementation(() => {});
     const groundControlModule = await import("../class/GroundControlToMajorTom");
     GroundControlToMajorTom = groundControlModule.GroundControlToMajorTom;
 
@@ -593,6 +592,93 @@ describe("GroundControlToMajorTom", () => {
 
       // The method should reject when fetch fails
       await expect((GroundControlToMajorTom as any)._pushToFcm(mockDataSource, "bearer-token", "test-token", fcmPayload, pushNotification)).rejects.toThrow("Network error");
+    });
+
+    it("logs a shortened copy of a rejected FCM push without changing the request or response", async () => {
+      const response = '{"error":{"code":400}}';
+      vi.mocked(global.fetch).mockResolvedValue(new Response(response, { status: 400 }));
+      const message = { type: 5, token: "test-token", os: "android", text: "A".repeat(50000) };
+
+      await GroundControlToMajorTom.pushMessage(mockDataSource, "key", "p8", message);
+
+      expect(JSON.parse(vi.mocked(global.fetch).mock.calls[0][1].body as string).message.notification.body).toBe(message.text);
+      expect(mockRepository.save).toHaveBeenCalledTimes(1);
+      const row = mockRepository.save.mock.calls[0][0];
+      expect(row).toMatchObject({ token: message.token, os: message.os, response, success: false });
+      expect(Buffer.byteLength(row.payload)).toBeLessThanOrEqual(65535);
+      const logged = JSON.parse(row.payload).message;
+      expect(logged.data.type).toBe("5");
+      expect(logged.data.text).toMatch(/^A+…$/);
+      expect(logged.notification.body).toBe(logged.data.text);
+    });
+
+    it("keeps a normal payload intact when only the provider response exceeds TEXT", async () => {
+      vi.mocked(global.fetch).mockResolvedValue(new Response(JSON.stringify({ name: "projects/mock/messages/123", detail: "é".repeat(33000) })));
+      const message = { type: 5, token: "test-token", os: "android", text: "hello" };
+
+      await GroundControlToMajorTom.pushMessage(mockDataSource, "key", "p8", message);
+
+      const row = mockRepository.save.mock.calls[0][0];
+      expect(row.success).toBe(true);
+      expect(JSON.parse(row.payload).message.notification.body).toBe("hello");
+      expect(Buffer.byteLength(row.response)).toBeLessThanOrEqual(65535);
+      expect(JSON.parse(row.response).truncated).toBe(true);
+    });
+
+    it("keeps the log row when many small fields exceed TEXT", async () => {
+      const response = '{"error":{"code":400}}';
+      vi.mocked(global.fetch).mockResolvedValue(new Response(response, { status: 400 }));
+      const message = { type: 5, token: "test-token", os: "android", text: "A".repeat(900) };
+      for (let i = 0; i < 64; i++) message[`field${i}`] = "B".repeat(990);
+      expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(65535);
+
+      await GroundControlToMajorTom.pushMessage(mockDataSource, "key", "p8", message);
+
+      const row = mockRepository.save.mock.calls[0][0];
+      expect(row).toMatchObject({ token: message.token, os: message.os, response, success: false });
+      expect(Buffer.byteLength(row.payload)).toBeLessThanOrEqual(65535);
+      expect(JSON.parse(row.payload).truncated).toBe(true);
+    });
+
+    it("should still fail the push when push_log save fails for another reason", async () => {
+      vi.mocked(global.fetch).mockResolvedValue(new Response('{"name":"projects/mock/messages/123"}'));
+      mockRepository.save.mockRejectedValue({ code: "ER_LOCK_DEADLOCK" });
+      const message = { type: 5, token: "test-token", os: "android", text: "hello" };
+
+      await expect(GroundControlToMajorTom.pushMessage(mockDataSource, "key", "p8", message)).rejects.toEqual({ code: "ER_LOCK_DEADLOCK" });
+    });
+  });
+
+  describe("_pushToApns", () => {
+    const message = { type: 5, token: "test-token", os: "ios", text: "hello" };
+    let request: EventEmitter;
+
+    beforeEach(() => {
+      request = Object.assign(new EventEmitter(), { setEncoding: vi.fn(), end: vi.fn() });
+      vi.spyOn(require("http2"), "connect").mockReturnValue({ on: vi.fn(), request: () => request, close: vi.fn() });
+    });
+
+    it("logs a successful APNs push once when multibyte text exceeds the byte limit", async () => {
+      const push = GroundControlToMajorTom.pushMessage(mockDataSource, "key", "p8", { ...message, text: "😀".repeat(9000) });
+      request.emit("response", { ":status": 200 });
+      request.emit("end");
+
+      await expect(push).resolves.toBeUndefined();
+      expect(mockRepository.save).toHaveBeenCalledTimes(1);
+      const row = mockRepository.save.mock.calls[0][0];
+      expect(row).toMatchObject({ token: message.token, os: "ios", success: true });
+      expect(JSON.parse(row.response)).toEqual({ ":status": 200, data: "" });
+      expect(Buffer.byteLength(row.payload)).toBeLessThanOrEqual(65535);
+      expect(JSON.parse(row.payload).aps.alert.body).toMatch(/^(😀)+…$/);
+    });
+
+    it.each(["end", "error"])("propagates other log failures after request %s", async (event) => {
+      mockRepository.save.mockRejectedValue({ code: "ER_LOCK_DEADLOCK" });
+      const push = GroundControlToMajorTom.pushMessage(mockDataSource, "key", "p8", message);
+      request.emit("response", { ":status": 400 });
+      request.emit(event, new Error("request failed"));
+
+      await expect(push).rejects.toEqual({ code: "ER_LOCK_DEADLOCK" });
     });
   });
 });
