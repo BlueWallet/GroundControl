@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { DataSource } from "typeorm";
 import { Request, Response, NextFunction } from "express";
+import { createHash } from "node:crypto";
 
 // Mock TypeORM entities
 vi.mock("../entity/TokenToAddress", () => ({
@@ -27,6 +28,9 @@ vi.mock("../entity/TokenConfiguration", () => ({
     created!: Date;
     last_online: Date = new Date();
   },
+}));
+vi.mock("../entity/TokenKey", () => ({
+  TokenKey: class TokenKey {},
 }));
 vi.mock("../entity/SendQueue", () => ({
   SendQueue: class SendQueue {},
@@ -61,14 +65,6 @@ vi.mock("../data-source", () => ({
   },
 }));
 
-// Mock crypto module using a factory function to ensure fresh instances
-vi.mock("crypto", () => ({
-  createHash: vi.fn().mockReturnValue({
-    update: vi.fn().mockReturnThis(),
-    digest: vi.fn().mockReturnValue("6c60f404f8167a38fc70eaf8c17cd92e60f96e3f9dd9b6b5d3b9b5d5c5b5a5a5"),
-  }),
-}));
-
 // Mock dotenv
 vi.mock("dotenv", () => ({
   config: vi.fn(),
@@ -96,6 +92,7 @@ describe("GroundController", () => {
   let mockDataSource: DataSource;
   let mockRepository: any;
   let mockQueryBuilder: any;
+  let mockKeyRepository: any;
   let groundController: any;
   let mockRequest: Partial<Request>;
   let mockResponse: Partial<Response>;
@@ -171,6 +168,8 @@ describe("GroundController", () => {
     (groundController as any)._tokenToTxidRepository = mockRepository;
     (groundController as any)._tokenConfigurationRepository = mockRepository;
     (groundController as any)._sendQueueRepository = mockRepository;
+    mockKeyRepository = { insert: vi.fn().mockResolvedValue({}), findOneBy: vi.fn().mockResolvedValue(null) };
+    (groundController as any)._tokenKeyRepository = mockKeyRepository;
   });
 
   afterEach(() => {
@@ -497,6 +496,160 @@ describe("GroundController", () => {
 
       await expect(groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext)).rejects.toThrow("Connection lost");
     });
+
+    const ENC = { v: 1, p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", auth: "BTBZMqHH6r4Tts7J_aSIgg" };
+    const dup = Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" });
+
+    it("stores the first key and answers 200", async () => {
+      mockRepository.findOneBy.mockResolvedValue({ token: "test-token", os: "ios", redacted: true });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockKeyRepository.insert).toHaveBeenCalledWith({ token: "test-token", os: "ios", ...ENC });
+      expect(mockRepository.save).toHaveBeenCalledWith(expect.objectContaining({ redacted: false }));
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      // the device learns from the answer that the key was taken; an older server answers with an empty body
+      expect(mockResponse.send).toHaveBeenCalledWith({ encrypted: true });
+    });
+
+    it("answers 400 for a malformed key and saves nothing", async () => {
+      mockRequest.body = { token: "test-token", os: "ios", enc: { v: 1, p256dh: "x", auth: "y" } };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(400);
+      expect(mockResponse.send).toHaveBeenCalledWith("invalid enc");
+      expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("answers 409 for a different key and changes nothing", async () => {
+      const config = { token: "test-token", os: "ios", level_all: true, redacted: false };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.insert.mockRejectedValue(dup);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC, auth: "AAAAAAAAAAAAAAAAAAAAAA" });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, level_all: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(409);
+      expect(mockResponse.send).toHaveBeenCalledWith("encryption key conflict");
+      expect(config.level_all).toBe(true);
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("is idempotent when the first registration is repeated", async () => {
+      mockRepository.findOneBy.mockResolvedValue({ token: "test-token", os: "ios", redacted: false });
+      mockKeyRepository.insert.mockRejectedValue(dup);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+    });
+
+    it("refuses to disable redacted for a keyed token without the key", async () => {
+      const config = { token: "test-token", os: "ios", redacted: true };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(403);
+      expect(mockResponse.send).toHaveBeenCalledWith("redacted cannot be disabled");
+      expect(config.redacted).toBe(true);
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("disables redacted for a keyed token when the same key is presented", async () => {
+      const config = { token: "test-token", os: "ios", redacted: true };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.insert.mockRejectedValue(dup);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", enc: ENC, redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(config.redacted).toBe(false);
+    });
+
+    it("lets anyone enable redacted for a keyed token", async () => {
+      const config = { token: "test-token", os: "ios", redacted: false };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC });
+      mockRequest.body = { token: "test-token", os: "ios", redacted: true };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(config.redacted).toBe(true);
+    });
+
+    describe("UnifiedPush", () => {
+      const ENDPOINT = "https://ntfy.sh/upABCDEF123456?up=1";
+      const TOKEN = "e8a2c5bf0c3b9a2f0e0f2f4b1a6a2f6d1c9f3c1c4e7c2f8d9a0b1c2d3e4f5a6b";
+
+      beforeEach(() => {
+        process.env.VAPID_PRIVATE_KEY = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+      });
+
+      it("answers 400 when the server does not deliver to UnifiedPush", async () => {
+        delete process.env.VAPID_PRIVATE_KEY;
+        const token = createHash("sha256").update(ENDPOINT).digest("hex");
+        mockRequest.body = { token, os: "unifiedpush", enc: ENC, endpoint: ENDPOINT };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(400);
+        expect(mockResponse.send).toHaveBeenCalledWith("unifiedpush is not enabled");
+        expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      });
+
+      it("stores the endpoint with the key when the token is its hash", async () => {
+        const token = createHash("sha256").update(ENDPOINT).digest("hex");
+        mockRequest.body = { token, os: "unifiedpush", enc: ENC, endpoint: ENDPOINT };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockKeyRepository.insert).toHaveBeenCalledWith({ token, os: "unifiedpush", ...ENC, endpoint: ENDPOINT });
+        expect(mockResponse.status).toHaveBeenCalledWith(200);
+      });
+
+      it("answers 400 when the endpoint is missing or is not what the token is the hash of", async () => {
+        for (const endpoint of [undefined, ENDPOINT]) {
+          mockRequest.body = { token: TOKEN, os: "unifiedpush", enc: ENC, endpoint };
+          await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+          expect(mockResponse.status).toHaveBeenLastCalledWith(400);
+          expect(mockResponse.send).toHaveBeenLastCalledWith("invalid endpoint");
+        }
+        expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+        expect(mockRepository.save).not.toHaveBeenCalled();
+      });
+
+      it("answers 400 without a key, because there is no unencrypted delivery", async () => {
+        mockRequest.body = { token: TOKEN, os: "unifiedpush", level_all: true };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(400);
+        expect(mockResponse.send).toHaveBeenCalledWith("enc required");
+        expect(mockRepository.save).not.toHaveBeenCalled();
+      });
+
+      it("accepts later settings changes without the key", async () => {
+        mockKeyRepository.findOneBy.mockResolvedValue({ ...ENC, endpoint: ENDPOINT });
+        mockRequest.body = { token: TOKEN, os: "unifiedpush", level_all: false };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(200);
+        expect(mockRepository.save).toHaveBeenCalledWith(expect.objectContaining({ level_all: false }));
+      });
+    });
+
+    it("answers 400 to a key for an os the sender would not look it up by", async () => {
+      for (const os of ["macos", "iOS", "UnifiedPush", "Android"]) {
+        mockRequest.body = { token: "test-token", os, enc: ENC };
+        await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+        expect(mockResponse.status, os).toHaveBeenLastCalledWith(400);
+        expect(mockResponse.send, os).toHaveBeenLastCalledWith("invalid os");
+      }
+      expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      expect(mockRepository.save).not.toHaveBeenCalled();
+    });
+
+    it("keeps the legacy behaviour for a token without a key", async () => {
+      const config = { token: "test-token", os: "ios", redacted: true };
+      mockRepository.findOneBy.mockResolvedValue(config);
+      mockRequest.body = { token: "test-token", os: "ios", redacted: false };
+      await groundController.setTokenConfiguration(mockRequest, mockResponse, mockNext);
+      expect(mockResponse.status).toHaveBeenCalledWith(200);
+      expect(config.redacted).toBe(false);
+      expect(mockKeyRepository.insert).not.toHaveBeenCalled();
+      expect(mockResponse.send).toHaveBeenCalledWith("");
+    });
   });
 
   describe("enqueue", () => {
@@ -712,6 +865,20 @@ describe("GroundController", () => {
 
       expect(result.last_processed_block).toBe(0);
       expect(result.send_queue_size).toBe(0);
+      expect(result.vapid_public_key).toBeUndefined();
+    });
+
+    it("should report the VAPID public key when UnifiedPush is configured", async () => {
+      process.env.VAPID_PRIVATE_KEY = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+      mockConnection.getRepository.mockReturnValueOnce({ findOneBy: vi.fn().mockResolvedValue(null) }).mockReturnValueOnce({ count: vi.fn().mockResolvedValue(0) });
+      mockConnection.createQueryBuilder.mockReturnValueOnce({
+        where: vi.fn().mockReturnThis(),
+        getCount: vi.fn().mockResolvedValue(0),
+      });
+
+      const result = await groundController.ping({} as Request, mockResponse as Response, mockNext);
+
+      expect(result.vapid_public_key).toBe("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8");
     });
   });
 });

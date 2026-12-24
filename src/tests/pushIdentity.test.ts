@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, pushIdentityFitsStorage } from "../push-identity";
+import { PUSH_IDENTITY_MAX_LENGTH, fitsVarcharColumn, isDataTooLongError, normalizeOs, pushIdentityFitsStorage } from "../push-identity";
 
 describe("pushIdentityFitsStorage", () => {
   it("accepts a normal device token and os", () => {
@@ -26,6 +26,16 @@ describe("pushIdentityFitsStorage", () => {
     expect(pushIdentityFitsStorage("ios", "")).toBe(false);
     expect(pushIdentityFitsStorage("", "token")).toBe(false);
     expect(pushIdentityFitsStorage("ios", 123)).toBe(false);
+  });
+});
+
+describe("normalizeOs", () => {
+  it("keeps the three transports apart and treats the rest as ios", () => {
+    expect(normalizeOs("android")).toBe("android");
+    expect(normalizeOs("unifiedpush")).toBe("unifiedpush");
+    expect(normalizeOs("ios")).toBe("ios");
+    expect(normalizeOs("macos")).toBe("ios");
+    expect(normalizeOs(undefined)).toBe("ios");
   });
 });
 

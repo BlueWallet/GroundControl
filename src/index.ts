@@ -9,11 +9,12 @@ import { TokenToTxid } from "./entity/TokenToTxid";
 import { TokenToAddress } from "./entity/TokenToAddress";
 import { DataSource } from "typeorm";
 import { ADDRESS_IGNORE_LIST } from "./address-ignore-list";
+import { transportConfigError } from "./transports";
 require("dotenv").config();
 const helmet = require("helmet");
 const cors = require("cors");
-if (!process.env.JAWSDB_MARIA_URL || !process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.GOOGLE_PROJECT_ID) {
-  console.error("not all env variables set");
+if (!process.env.JAWSDB_MARIA_URL || transportConfigError()) {
+  console.error("not all env variables set:", transportConfigError() ?? "JAWSDB_MARIA_URL");
   process.exit();
 }
 

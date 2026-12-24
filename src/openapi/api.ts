@@ -90,8 +90,14 @@ export type paths = {
   "/setTokenConfiguration": {
     post: {
       responses: {
-        /** OK */
+        /** OK. The body is `{ "encrypted": true }` when the request carried `enc` and the token has that key, empty otherwise */
         200: unknown;
+        /** `enc` is malformed; or, for UnifiedPush, `endpoint` is not acceptable or the token has no key yet and `enc` is missing */
+        400: unknown;
+        /** `redacted` can be turned off for a token that has an encryption key only together with that same key */
+        403: unknown;
+        /** this token already has a different encryption key. Nothing was changed */
+        409: unknown;
       };
       requestBody: {
         content: {
@@ -99,6 +105,9 @@ export type paths = {
             ({
               token: string;
               os: string;
+              enc?: components["schemas"]["EncryptionKey"];
+              /** @description UnifiedPush only (`os` is `unifiedpush`): the URL the distributor gave to the app, sent together with `enc`. `token` must be the hex SHA-256 of it */
+              endpoint?: string;
             } & { [key: string]: unknown }) & { [key: string]: unknown };
         };
       };
@@ -134,6 +143,8 @@ export type components = {
       last_processed_block?: number;
       send_queue_size?: number;
       sent_24h?: number;
+      /** @description Present when the server delivers through UnifiedPush. The app passes it to the distributor when it registers */
+      vapid_public_key?: string;
       /** @description Distinct subscribed txids per calendar day, from midnight 7 days ago through now. This estimates transactions sent from BlueWallet. ios_txids and android_txids can count the same txid. txids counts it once. */
       sent_txs?: ({
         day?: string;
@@ -155,6 +166,15 @@ export type components = {
       redacted?: boolean;
       lang?: string;
       app_version?: string;
+    } & { [key: string]: unknown };
+    /** @description Key of the device for RFC 8291 encryption. Once a token has it, every notification to that token is encrypted. It is set once per token, cannot be replaced and is never returned */
+    EncryptionKey: {
+      /** @enum {integer} */
+      v: 1;
+      /** @description P-256 public key, uncompressed (65 bytes), base64url without padding */
+      p256dh: string;
+      /** @description auth secret (16 bytes), base64url without padding */
+      auth: string;
     } & { [key: string]: unknown };
     /** @description object thats posted to GroundControl to notify end-user that his specific invoice was paid by someone */
     LightningInvoiceSettledNotification: {
@@ -182,7 +202,7 @@ export type components = {
       type: 1 | 2 | 3 | 4 | 5;
       token: string;
       /** @enum {string} */
-      os: "android" | "ios";
+      os: "android" | "ios" | "unifiedpush";
       badge?: number;
       level: components["schemas"]["NotificationLevel"];
     } & { [key: string]: unknown };

@@ -7,6 +7,9 @@ import { TokenToTxid } from "../entity/TokenToTxid";
 import { components } from "../openapi/api";
 import { StringUtils } from "../utils/stringUtils";
 import { assertNotificationPayloadIsSendable } from "../notification-payload";
+import { anyTransportEnabled, transportEnabled } from "../transports";
+import { sendWebPush } from "../unifiedpush";
+import { vapidAuthorization } from "../vapid";
 const jwt = require("jsonwebtoken");
 const http2 = require("http2");
 require("dotenv").config();
@@ -14,17 +17,20 @@ require("dotenv").config();
 const MARIADB_TEXT_MAX_BYTES = 65535;
 const LOG_PREVIEW_LENGTH = 1024;
 
-if (!process.env.APNS_P8 || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_KEY_FILE || !process.env.GOOGLE_PROJECT_ID) {
+if (!anyTransportEnabled()) {
   console.error("not all env variables set");
   process.exit();
 }
 
-const keyFileStr = Buffer.from(process.env.GOOGLE_KEY_FILE, "hex").toString("ascii");
-require("fs").writeFileSync("/tmp/google_key_file.json", keyFileStr, { encoding: "ascii" });
-const auth = new GoogleAuth({
-  keyFile: "/tmp/google_key_file.json",
-  scopes: "https://www.googleapis.com/auth/cloud-platform",
-});
+let auth: GoogleAuth;
+if (transportEnabled("android")) {
+  const keyFileStr = Buffer.from(process.env.GOOGLE_KEY_FILE, "hex").toString("ascii");
+  require("fs").writeFileSync("/tmp/google_key_file.json", keyFileStr, { encoding: "ascii" });
+  auth = new GoogleAuth({
+    keyFile: "/tmp/google_key_file.json",
+    scopes: "https://www.googleapis.com/auth/cloud-platform",
+  });
+}
 
 /**
  * Since we cant attach any code to openapi schema definition, this is a repository of transforming pushnotification object
@@ -229,6 +235,53 @@ export class GroundControlToMajorTom {
 
     if (pushNotification.os === "android") return GroundControlToMajorTom._pushToFcm(dataSource, serverKey, pushNotification.token, fcmPayload, pushNotification);
     if (pushNotification.os === "ios") return GroundControlToMajorTom._pushToApns(dataSource, apnsP8, pushNotification.token, apnsPayload, pushNotification, pushNotification.hash);
+  }
+
+  /**
+   * For a token that has an encryption key. Apple and Google get the ciphertext and nothing else:
+   * no title, no badge, no data fields. The app decrypts and builds the text itself.
+   */
+  static async pushEncrypted(dataSource: DataSource, serverKey: string, apnsP8: string, target: { token: string; os: string; endpoint?: string }, push: { body: Buffer; collapseId?: string }): Promise<void> {
+    const enc = push.body.toString("base64url");
+    const noDataFields = {} as components["schemas"]["PushNotificationBase"];
+
+    // data-only and high priority, so that the app is woken up to decrypt it
+    const fcmPayload = { message: { data: { enc }, android: { priority: "HIGH", ttl: "86400s" } } };
+
+    // the alert is what the user sees if the app's notification extension cannot decrypt
+    const apnsPayload = { aps: { alert: { body: "New notification" }, "mutable-content": 1, sound: "default" }, enc, data: {} };
+
+    if (target.os === "android") return GroundControlToMajorTom._pushToFcm(dataSource, serverKey, target.token, fcmPayload, noDataFields);
+    if (target.os === "ios") return GroundControlToMajorTom._pushToApns(dataSource, apnsP8, target.token, apnsPayload, noDataFields, push.collapseId);
+    if (target.os === "unifiedpush" && target.endpoint) return GroundControlToMajorTom._pushToUnifiedPush(dataSource, target.token, target.endpoint, push);
+    console.warn(`nowhere to send an encrypted push for os ${target.os}`);
+  }
+
+  // the queue is sent one by one, so a push server that does not answer holds up everybody for the length of
+  // the timeout. after a failure its host gets a pause, and messages for it are skipped meanwhile
+  protected static unreachableUntil: Record<string, number> = {};
+
+  protected static async _pushToUnifiedPush(dataSource: DataSource, token: string, endpoint: string, push: { body: Buffer; collapseId?: string }): Promise<void> {
+    const paused = GroundControlToMajorTom.unreachableUntil;
+    const host = String(endpoint.split("/")[2]).toLowerCase(); // endpoints are stored without userinfo, so this is host and port
+    let response = "skipped: host did not respond a moment ago";
+    let success = false;
+    if (!(paused[host] > Date.now())) {
+      try {
+        // Topic makes the push server replace an undelivered message about the same event; it is limited to 32 characters
+        const status = await sendWebPush(endpoint, push.body, { topic: push.collapseId?.slice(0, 32), authorization: vapidAuthorization(endpoint, Date.now()) });
+        response = String(status);
+        success = status >= 200 && status < 300;
+        if (status === 404 || status === 410) await GroundControlToMajorTom.killDeadToken(dataSource, token);
+      } catch (error) {
+        // the endpoint is a server of the user's choice. when it is down the message is lost, and the sender goes on with the queue
+        response = String(error?.message ?? error);
+        for (const key of Object.keys(paused)) if (paused[key] <= Date.now()) delete paused[key];
+        paused[host] = Date.now() + 60000;
+      }
+    }
+
+    await GroundControlToMajorTom.savePushLog(dataSource, { token, os: "unifiedpush", payload: "", response, success });
   }
 
   protected static async _pushToApns(dataSource: DataSource, apnsP8: string, token: string, apnsPayload: object, pushNotification: components["schemas"]["PushNotificationBase"], collapseId): Promise<void> {

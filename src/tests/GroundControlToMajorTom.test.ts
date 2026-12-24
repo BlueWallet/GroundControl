@@ -20,6 +20,9 @@ vi.mock("../entity/TokenToTxid", () => ({
 // Mock dependencies
 vi.mock("google-auth-library");
 vi.mock("jsonwebtoken");
+vi.mock("../unifiedpush", () => ({
+  sendWebPush: vi.fn(),
+}));
 vi.mock("dotenv", () => ({
   config: vi.fn(),
 }));
@@ -383,6 +386,116 @@ describe("GroundControlToMajorTom", () => {
         }),
         notificationWithoutMemo
       );
+    });
+  });
+
+  describe("pushEncrypted", () => {
+    const push = { body: Buffer.from("CIPHERTEXT"), collapseId: "c".repeat(64) };
+
+    it("sends a data-only high-priority FCM message with nothing but enc", async () => {
+      (global.fetch as any).mockResolvedValue({ text: vi.fn().mockResolvedValue('{"name":"ok"}') });
+
+      await GroundControlToMajorTom.pushEncrypted(mockDataSource, "bearer", "jwt", { token: "T", os: "android" }, push);
+
+      const sent = JSON.parse((global.fetch as any).mock.calls[0][1].body);
+      expect(sent).toEqual({ message: { token: "T", data: { enc: "Q0lQSEVSVEVYVA" }, android: { priority: "HIGH", ttl: "86400s" } } });
+    });
+
+    it("sends a generic mutable APNS alert with enc and a hashed collapse id", async () => {
+      const mockApnsPush = vi.spyOn(GroundControlToMajorTom as any, "_pushToApns").mockResolvedValue(undefined);
+
+      await GroundControlToMajorTom.pushEncrypted(mockDataSource, "bearer", "jwt", { token: "T", os: "ios" }, push);
+
+      const [, , token, payload, dataFields, collapseId] = mockApnsPush.mock.calls[0];
+      expect(token).toBe("T");
+      expect(payload).toEqual({ aps: { alert: { body: "New notification" }, "mutable-content": 1, sound: "default" }, enc: "Q0lQSEVSVEVYVA", data: {} });
+      expect(dataFields).toEqual({});
+      expect(collapseId).toBe("c".repeat(64));
+    });
+
+    describe("to UnifiedPush", () => {
+      const target = { token: "hash-of-endpoint", os: "unifiedpush", endpoint: "https://ntfy.sh/upABC" };
+      let sendWebPush: any;
+
+      beforeEach(async () => {
+        sendWebPush = (await import("../unifiedpush")).sendWebPush;
+        (GroundControlToMajorTom as any).unreachableUntil = {};
+      });
+
+      it("posts the raw ciphertext to the endpoint and logs the delivery", async () => {
+        sendWebPush.mockResolvedValue(201);
+
+        await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+
+        expect(sendWebPush).toHaveBeenCalledWith("https://ntfy.sh/upABC", push.body, { topic: "c".repeat(32), authorization: undefined });
+        expect(mockRepository.save).toHaveBeenCalledWith({ token: "hash-of-endpoint", os: "unifiedpush", payload: "", response: "201", success: true });
+        expect(mockQueryBuilder.delete).not.toHaveBeenCalled();
+      });
+
+      it("drops the subscriptions of an endpoint that is gone", async () => {
+        for (const status of [404, 410]) {
+          sendWebPush.mockResolvedValue(status);
+          await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+        }
+
+        expect(mockQueryBuilder.where).toHaveBeenCalledWith("token = :token", { token: "hash-of-endpoint" });
+        expect(mockQueryBuilder.delete).toHaveBeenCalledTimes(6);
+        expect(mockRepository.save).toHaveBeenLastCalledWith(expect.objectContaining({ response: "410", success: false }));
+      });
+
+      it("keeps the subscriptions when the server merely refuses the message", async () => {
+        sendWebPush.mockResolvedValue(429);
+
+        await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+
+        expect(mockQueryBuilder.delete).not.toHaveBeenCalled();
+        expect(mockRepository.save).toHaveBeenCalledWith(expect.objectContaining({ response: "429", success: false }));
+      });
+
+      it("survives an unreachable endpoint", async () => {
+        sendWebPush.mockRejectedValue(new Error("getaddrinfo ENOTFOUND ntfy.sh"));
+
+        await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+
+        expect(mockRepository.save).toHaveBeenCalledWith(expect.objectContaining({ response: "getaddrinfo ENOTFOUND ntfy.sh", success: false }));
+      });
+
+      it("gives a host that did not respond a minute of rest, so that it cannot hold up the queue", async () => {
+        vi.useFakeTimers();
+        try {
+          sendWebPush.mockRejectedValueOnce(new Error("timeout")).mockResolvedValue(201);
+          await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+          await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", { ...target, endpoint: "https://NTFY.sh/other" }, push);
+          expect(sendWebPush).toHaveBeenCalledTimes(1);
+          expect(mockRepository.save).toHaveBeenLastCalledWith(expect.objectContaining({ response: "skipped: host did not respond a moment ago", success: false }));
+
+          // another server is not affected
+          await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", { ...target, endpoint: "https://push.example.org/up" }, push);
+          expect(sendWebPush).toHaveBeenCalledTimes(2);
+
+          vi.advanceTimersByTime(61000);
+          await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+          expect(sendWebPush).toHaveBeenCalledTimes(3);
+          expect(mockRepository.save).toHaveBeenLastCalledWith(expect.objectContaining({ response: "201", success: true }));
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("signs the request when a VAPID key is configured", async () => {
+        process.env.VAPID_PRIVATE_KEY = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+        sendWebPush.mockResolvedValue(201);
+
+        await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", target, push);
+
+        expect(sendWebPush.mock.calls[0][2].authorization).toMatch(/^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8$/);
+      });
+
+      it("sends nothing without an endpoint", async () => {
+        await GroundControlToMajorTom.pushEncrypted(mockDataSource, "", "", { token: "hash-of-endpoint", os: "unifiedpush" }, push);
+
+        expect(sendWebPush).not.toHaveBeenCalled();
+      });
     });
   });
 

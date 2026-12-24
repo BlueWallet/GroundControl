@@ -2,14 +2,17 @@ import "reflect-metadata";
 import { SendQueue } from "./entity/SendQueue";
 import { GroundControlToMajorTom } from "./class/GroundControlToMajorTom";
 import { TokenConfiguration } from "./entity/TokenConfiguration";
+import { TokenKey } from "./entity/TokenKey";
 import { NOTIFICATION_LEVEL_NEWS, NOTIFICATION_LEVEL_PRICE, NOTIFICATION_LEVEL_TIPS, NOTIFICATION_LEVEL_TRANSACTIONS } from "./openapi/constants";
 import dataSource from "./data-source";
 import { components } from "./openapi/api";
 import { isDataTooLongError, PUSH_IDENTITY_MAX_LENGTH, pushIdentityFitsStorage } from "./push-identity";
 import { MalformedNotificationError, notificationPayloadIsSendable } from "./notification-payload";
+import { planDelivery } from "./encrypted-push";
+import { transportConfigError, transportEnabled } from "./transports";
 require("dotenv").config();
-if (!process.env.GOOGLE_KEY_FILE || !process.env.APNS_P8 || !process.env.APNS_TOPIC || !process.env.APPLE_TEAM_ID || !process.env.APNS_P8_KID || !process.env.GOOGLE_PROJECT_ID) {
-  console.error("not all env variables set");
+if (transportConfigError()) {
+  console.error("not all env variables set:", transportConfigError());
   process.exit();
 }
 
@@ -33,6 +36,7 @@ dataSource
 
     const sendQueueRepository = dataSource.getRepository(SendQueue);
     const tokenConfigurationRepository = dataSource.getRepository(TokenConfiguration);
+    const tokenKeyRepository = dataSource.getRepository(TokenKey);
 
     while (1) {
       // getting random record so multiple workers wont fight for the same record to send
@@ -74,6 +78,12 @@ dataSource
         const tokenLength = typeof payload?.token === "string" ? payload.token.length : 0;
         const osLength = typeof payload?.os === "string" ? payload.os.length : 0;
         console.warn(`dropping send_queue id=${record.id}: os/token missing or longer than ${PUSH_IDENTITY_MAX_LENGTH} (os length=${osLength}, token length=${tokenLength})`);
+        await sendQueueRepository.remove(record);
+        continue;
+      }
+
+      if (!transportEnabled(payload.os)) {
+        console.warn(`dropping send_queue id=${record.id}: no transport for os ${payload.os}`);
         await sendQueueRepository.remove(record);
         continue;
       }
@@ -121,17 +131,15 @@ dataSource
         continue;
       }
 
-      if (!!tokenConfig.redacted) {
-        // user wants to hide contents from apple/google
-        const redactedPayload: components["schemas"]["PushNotificationMessage"] = {
-          type: 5,
-          text: "You have a new notification",
-          token: payload.token,
-          os: payload.os,
-          level: NOTIFICATION_LEVEL_TRANSACTIONS,
-        };
-        payload = redactedPayload;
+      // redacted: user wants to hide contents from apple/google. a token with a key gets ciphertext instead
+      const tokenKey = await tokenKeyRepository.findOneBy({ os: payload.os, token: payload.token });
+      const delivery = planDelivery(payload, !!tokenConfig.redacted, tokenKey, Date.now());
+      if (!delivery) {
+        console.warn(`dropping send_queue id=${record.id}: nothing to send`);
+        await sendQueueRepository.remove(record);
+        continue;
       }
+      if ("plain" in delivery) payload = delivery.plain;
 
       if (!notificationPayloadIsSendable(payload)) {
         console.warn(`dropping send_queue id=${record.id}: type ${payload?.type} notification is missing a required field`);
@@ -144,35 +152,44 @@ dataSource
         process.exit(2);
       }, 21000);
       try {
+        // only the credentials of the transport in use: the other one may be not configured at all
+        const serverKey = payload.os === "android" ? await GroundControlToMajorTom.getGoogleCredentials() : "";
+        const apnsJwt = payload.os === "ios" ? GroundControlToMajorTom.getApnsJwtToken() : "";
+        if ("encrypted" in delivery) {
+          process.env.VERBOSE && console.log("pushing encrypted to token", payload.token, payload.os);
+          await GroundControlToMajorTom.pushEncrypted(connection, serverKey, apnsJwt, { token: payload.token, os: payload.os, endpoint: tokenKey.endpoint }, delivery.encrypted);
+          await sendQueueRepository.remove(record);
+          continue;
+        }
         switch (payload.type) {
           case 2:
             payload = <components["schemas"]["PushNotificationOnchainAddressGotPaid"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushOnchainAddressWasPaid(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushOnchainAddressWasPaid(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 3:
             payload = <components["schemas"]["PushNotificationOnchainAddressGotUnconfirmedTransaction"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushOnchainAddressGotUnconfirmedTransaction(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushOnchainAddressGotUnconfirmedTransaction(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 1:
             payload = <components["schemas"]["PushNotificationLightningInvoicePaid"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushLightningInvoicePaid(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushLightningInvoicePaid(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 4:
             payload = <components["schemas"]["PushNotificationTxidGotConfirmed"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushOnchainTxidGotConfirmed(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushOnchainTxidGotConfirmed(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           case 5:
             payload = <components["schemas"]["PushNotificationMessage"]>payload;
             process.env.VERBOSE && console.log("pushing to token", payload.token, payload.os);
-            await GroundControlToMajorTom.pushMessage(connection, await GroundControlToMajorTom.getGoogleCredentials(), GroundControlToMajorTom.getApnsJwtToken(), payload);
+            await GroundControlToMajorTom.pushMessage(connection, serverKey, apnsJwt, payload);
             await sendQueueRepository.remove(record);
             break;
           default:
